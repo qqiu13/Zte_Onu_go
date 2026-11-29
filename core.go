@@ -273,15 +273,13 @@ func buildMagic(mac6 []byte, tail []int) ([]byte, []int, error) {
 	}
 	words = append(words, tl...)
 
+	// info=len(words)=12 → 报文体必须是 12 个 DWORD（48B），原先 11×4+2 只有 46B
 	var buf bytes.Buffer
-	for i := 0; i < 11 && i < len(words); i++ {
+	for i := 0; i < len(words); i++ {
 		var b [4]byte
 		binary.LittleEndian.PutUint32(b[:], uint32(words[i]))
 		buf.Write(b[:])
 	}
-	var h [2]byte
-	binary.LittleEndian.PutUint16(h[:], uint16(words[11]))
-	buf.Write(h[:])
 	return buf.Bytes(), words, nil
 }
 
@@ -344,19 +342,36 @@ func rsaGen(rnd *rand.Rand, siMod int) rsaKey {
 	return rsaKey{P: p, Q: q, N: n, Phi: phi, E: E, D: modInverse(E, phi)}
 }
 
-func buildSendInfo(serverMAC []byte, seq [][]byte, rsa rsaKey, siExp, siMod int) []byte {
-	xs := []int{0, rsa.D, 0, rsa.N}
-	arr := make([]int, 0, 4+6+len(seq)*6)
-	for _, x := range xs {
-		arr = append(arr, powMod(x, siExp, siMod))
+// 0x40c810 组包常量：非 C 分支用固定编码指数/模数，并带 3421/3411 两个常量段
+const (
+	keyExp = 0x17
+	keyMod = 0x9E9
+)
+
+var (
+	macConstA = []byte{0x00, 0xFF, 0x72, 0x46, 0x34, 0x21}
+	macConstB = []byte{0x00, 0xFF, 0x72, 0x46, 0x34, 0x11}
+)
+
+func buildSendInfo(core string, serverMAC []byte, seq [][]byte, rsa rsaKey, siExp, siMod int) []byte {
+	var arr []int
+	var data []byte
+	var exp, mod int
+	if core == "C" {
+		for _, x := range []int{0, rsa.D, 0, rsa.N} {
+			arr = append(arr, powMod(x, siExp, siMod))
+		}
+		exp, mod = rsa.E, rsa.N
+		data = append(data, serverMAC...)
+	} else {
+		// 非 C 分支没有 4 个头部字，固定用 23/2537
+		exp, mod = keyExp, keyMod
 	}
-	data := make([]byte, 0, 6+6*len(seq))
-	data = append(data, serverMAC...)
 	for _, m := range seq {
 		data = append(data, m...)
 	}
 	for _, b := range data {
-		arr = append(arr, powMod(int(b), rsa.E, rsa.N))
+		arr = append(arr, powMod(int(b), exp, mod))
 	}
 
 	var body bytes.Buffer
@@ -369,16 +384,19 @@ func buildSendInfo(serverMAC []byte, seq [][]byte, rsa rsaKey, siExp, siMod int)
 	return append(out, body.Bytes()...)
 }
 
-func buildSeq(clientMAC []byte, pattern string) [][]byte {
-	out := make([][]byte, 0, len(pattern))
-	for i := 0; i < len(pattern); i++ {
-		if pattern[i] == 'a' {
-			out = append(out, clientMAC)
-		} else {
-			out = append(out, []byte{0x00, 0xFF, 0x72, 0x46, 0x34, 0x11})
-		}
+func buildSeq(clientMAC []byte, rnd *rand.Rand) [][]byte {
+	cp := func(b []byte) []byte {
+		x := make([]byte, len(b))
+		copy(x, b)
+		return x
 	}
-	return out
+	out := make([][]byte, 0, 4)
+	out = append(out, cp(clientMAC), cp(macConstA), cp(macConstB))
+	r6 := make([]byte, 6)
+	for i := range r6 {
+		r6[i] = byte(rnd.Intn(256))
+	}
+	return append(out, r6)
 }
 
 func detectCore(txt []byte) string {
@@ -431,21 +449,20 @@ func calcSeed(rand60 int, field []byte) int {
 	return v
 }
 
-func plainStep4(verS, user, pw, core, fmtName string) []byte {
+func plainStep4(ms int, verS, user, pw, core, fmtName string) []byte {
 	body := ""
-	if fmtName == "login" || (fmtName == "" && core == "A") {
+	if fmtName == "login" {
+		// 旧固件兼容变体，仅在显式指定 fmtName="login" 时使用
 		body = fmt.Sprintf("CheckLoginAuth.gch?LoginUser=%s&LoginUserPassword=%s", user, pw)
 	} else {
-		body = fmt.Sprintf("CheckLoginAuth.gch?version%s&user=%s&pass=%s", verS, user, pw)
+		// 原程序 0x406e60：time→version→user→pass，pass 收尾
+		body = fmt.Sprintf("CheckLoginAuth.gch?time%d&version%s&user=%s&pass=%s", ms, verS, user, pw)
 	}
 	return latin1Bytes(body)
 }
 
-func plainStep5(mode int, fmuser, tail, core string) []byte {
-	if core == "A" {
-		return latin1Bytes(fmt.Sprintf("FactoryMode.gch?FacMode=%d&FacUser=%s%s", mode, fmuser, tail))
-	}
-	return latin1Bytes(fmt.Sprintf("FactoryMode.gch?mode=%d&user=%s%s", mode, fmuser, tail))
+func plainStep5(ms, mode int, fmuser, tail, core string) []byte {
+	return latin1Bytes(fmt.Sprintf("FactoryMode.gch?time%d&mode=%d&user=%s%s", ms, mode, fmuser, tail))
 }
 
 func normVersion(v string) (string, string) {
