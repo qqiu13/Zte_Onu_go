@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/hex"
 	"fmt"
 	"io"
@@ -23,6 +24,7 @@ type webFac struct {
 	mac     []byte
 	timeout time.Duration
 	verbose bool
+	cli     *http.Client
 }
 
 func newWebFac(host string, port int, mac []byte, timeout float64, verbose bool) *webFac {
@@ -32,6 +34,8 @@ func newWebFac(host string, port int, mac []byte, timeout float64, verbose bool)
 		mac:     mac,
 		timeout: dur(timeout),
 		verbose: verbose,
+		// 五步共用一个连接池：设备状态机按连接/IP 记，短连接更容易撞 400
+		cli: &http.Client{},
 	}
 }
 
@@ -46,8 +50,9 @@ func (w *webFac) post(path string, body []byte, timeout time.Duration) (*httpRes
 	if t <= 0 {
 		t = w.timeout
 	}
-	cli := &http.Client{Timeout: t}
-	req, err := http.NewRequest(http.MethodPost,
+	ctx, cancel := context.WithTimeout(context.Background(), t)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost,
 		fmt.Sprintf("http://%s:%d%s", w.host, w.port, path), bytes.NewReader(body))
 	if err != nil {
 		return nil, err
@@ -56,7 +61,7 @@ func (w *webFac) post(path string, body []byte, timeout time.Duration) (*httpRes
 	req.Header.Set("Content-Type", "text/plain")
 	req.Header.Set("Referer", fmt.Sprintf("http://%s/login.html", w.host))
 
-	resp, err := cli.Do(req)
+	resp, err := w.cli.Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -164,6 +169,7 @@ type runConfig struct {
 	Verbose    bool
 	Rnd        *rand.Rand
 	Progress   func(n int, ok bool, note string)
+	Attempt    int
 }
 
 func run(cfg runConfig) *result {
@@ -171,6 +177,7 @@ func run(cfg runConfig) *result {
 	if rnd == nil {
 		rnd = rand.New(rand.NewSource(time.Now().UnixNano()))
 	}
+	ms := int(time.Now().UnixMilli()) & 0x7FFFFFFF
 	res := newResult()
 	wf := newWebFac(cfg.Host, cfg.Port, normMACStr(cfg.MAC), cfg.Timeout, cfg.Verbose)
 
@@ -223,7 +230,14 @@ func run(cfg runConfig) *result {
 		wf.log("    S1 connection failed: %v", err)
 		mark(1, true, "(no response)")
 	} else if r1.StatusCode != 200 {
-		mark(1, false, "")
+		// 400 = 状态机里还留着上一轮 state（1:500ms，2/3/5:3s 才超时复位）
+		mark(1, false, fmt.Sprintf("step1=%d", r1.StatusCode))
+		if cfg.Attempt == 0 {
+			wf.log("    step1=%d: state machine is dirty, wait 3.2s then restart", r1.StatusCode)
+			time.Sleep(dur(3.2))
+			cfg.Attempt = 1
+			return run(cfg)
+		}
 		return res.finish()
 	} else {
 		mark(1, true, "")
@@ -312,7 +326,7 @@ func run(cfg runConfig) *result {
 	if serverMAC == nil {
 		serverMAC = make([]byte, 6)
 	}
-	seq := buildSeq(wf.mac, "aabb")
+	seq := buildSeq(wf.mac, rnd)
 
 	if !hasRSA && !useMagic && !skipSI && !cfg.InfoSimple {
 		rsa = rsaGen(rnd, siMod)
@@ -337,11 +351,11 @@ func run(cfg runConfig) *result {
 		plain = append([]byte(fmt.Sprintf("SendInfo.gch?info=%d|", len(words))), seg...)
 		wf.log("    [magic] MAC=%s N=%d", macStr(trunc(m, 6)), len(words))
 	case !skipSI:
-		plain = buildSendInfo(serverMAC, seq, rsa, siExp, siMod)
+		plain = buildSendInfo(core, serverMAC, seq, rsa, siExp, siMod)
 		if parts := bytes.SplitN(plain, []byte("info="), 2); len(parts) == 2 {
 			n3, _ := strconv.Atoi(string(bytes.SplitN(parts[1], []byte("|"), 2)[0]))
-			if core == "B" && n3%6 != 0 {
-				wf.log("    N=%d, N%%6!=0: the B branch may reject it", n3)
+			if core != "C" && n3%6 != 0 {
+				wf.log("    N=%d, N%%6!=0: the device may reject it", n3)
 			}
 		}
 	}
@@ -362,9 +376,19 @@ func run(cfg runConfig) *result {
 		wf.log("    S3 plaintext %d bytes: %q", len(plain), trunc(plain, 56))
 		wf.log("    S3 response = %d, %d bytes", code3, len(r3.Content))
 		if code3 != 200 {
+			// httpd 0x1631C：对端 IP 在 ADev/ARP 表里的 MAC 必须与报文内 MAC 一致
+			if code3 == 401 {
+				wf.log("    S3 401 = ARP/MAC gate (httpd 0x1631C), not credentials: " +
+					"check that -m is this PC's real NIC MAC")
+			}
 			if core == "A" && cfg.NoSendInfo != nil && !*cfg.NoSendInfo {
 				skipSI = true
 			} else {
+				note := ""
+				if code3 == 401 {
+					note = "(401 = MAC mismatch, check -m)"
+				}
+				mark(3, false, note)
 				mark(4, false, "")
 				mark(5, false, "")
 				return res.finish()
@@ -386,7 +410,7 @@ func run(cfg runConfig) *result {
 	}
 
 	for ai, at := range attempts {
-		p4 := plainStep4(verS, at.user, at.pw, core, at.afmt)
+		p4 := plainStep4(ms, verS, at.user, at.pw, core, at.afmt)
 		r4, err := wf.postEnc(key, p4)
 		if err != nil {
 			wf.log("    S4 connection failed: %v", err)
@@ -414,6 +438,17 @@ func run(cfg runConfig) *result {
 			mark(4, true, note)
 			break
 		}
+		if code4 == 400 && bytes.Contains(d4, []byte("State_WebFac")) && cfg.Attempt == 0 {
+			// 状态错了换格式没用，必须等状态机超时后从 step1 重来
+			wf.log("    step4=400 State_WebFac is wrong -> wait 3.2s and restart the five steps")
+			time.Sleep(dur(3.2))
+			cfg.Attempt = 1
+			return run(cfg)
+		}
+		if code4 == 401 {
+			wf.log("    S4 401 = credentials rejected (httpd 0x2479C): user must be the " +
+				"device web admin, pass must sit at the end of the string")
+		}
 		if code4 != 401 && code4 != 400 {
 			mark(4, false, "")
 			break
@@ -429,7 +464,7 @@ func run(cfg runConfig) *result {
 	if cfg.Close {
 		p5 = latin1Bytes("FactoryMode.gch?close" + tail5)
 	} else {
-		p5 = plainStep5(cfg.Mode, cfg.FMUser, tail5, core)
+		p5 = plainStep5(ms, cfg.Mode, cfg.FMUser, tail5, core)
 	}
 	r5, err := wf.postEnc(key, p5)
 	if err != nil {
