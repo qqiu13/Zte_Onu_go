@@ -54,7 +54,14 @@ func runMain() int {
 	verbose := fs.Bool("v", false, "print per-step detail")
 
 	fs.Usage = func() { fs.PrintDefaults() }
-	if err := fs.Parse(os.Args[1:]); err != nil {
+	// Go 的 flag 包遇到第一个非 flag 参数就停止解析：
+	// `zte_onu 192.168.1.1 -m AA:..` 会把后面的 -m/-p 全丢掉。
+	// 这里把开头的裸 IP 挪到参数末尾，保持 README 的写法可用。
+	args := append([]string(nil), os.Args[1:]...)
+	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
+		args = append(args[1:], args[0])
+	}
+	if err := fs.Parse(args); err != nil {
 		return 2
 	}
 
